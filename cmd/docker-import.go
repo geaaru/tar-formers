@@ -127,25 +127,25 @@ func importDockerContainer(tarformers *executor.TarFormers,
 
 	inReader, err := hostCommand.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("Error on get stdin pipe :" + err.Error())
+		return fmt.Errorf("Error on get stdin pipe: %s", err.Error())
 	}
 
 	tarformers.SetWriter(inReader)
 
 	err = hostCommand.Start()
 	if err != nil {
-		return fmt.Errorf("Error on start " + err.Error())
+		return fmt.Errorf("Error on start: %s", err.Error())
 	}
 
 	if file != "" {
 		err = tarformers.RunTaskBridge(sReader, s)
 		if err != nil {
-			return fmt.Errorf("Error on process tarball :" + err.Error())
+			return fmt.Errorf("Error on process tarball: %s", err.Error())
 		}
 	} else {
 		err = tarformers.RunTaskWriter(s)
 		if err != nil {
-			return fmt.Errorf("Error on process tarball :" + err.Error())
+			return fmt.Errorf("Error on process tarball: %s", err.Error())
 		}
 	}
 
@@ -155,7 +155,7 @@ func importDockerContainer(tarformers *executor.TarFormers,
 
 	err = hostCommand.Wait()
 	if err != nil {
-		return fmt.Errorf("Error on wait " + err.Error())
+		return fmt.Errorf("Error on wait: %s", err.Error())
 	}
 
 	res := hostCommand.ProcessState.ExitCode()
