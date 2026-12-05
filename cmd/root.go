@@ -33,7 +33,7 @@ const (
 
 Tar-formers - A golang tool to control tar flows/streams
 `
-	TARFORMERS_VERSION = `0.11.10`
+	TARFORMERS_VERSION = `0.12.0`
 )
 
 var (
