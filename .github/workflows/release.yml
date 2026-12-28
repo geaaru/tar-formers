@@ -29,7 +29,17 @@ jobs:
         run: |
           echo "GOVERSION=$(go env GOVERSION)" >> $GITHUB_ENV
 
+      - name: Build GoReleaser snapshot
+        if: github.event_name == 'pull_request'
+        uses: goreleaser/goreleaser-action@v4
+        with:
+          version: latest
+          args: release --snapshot --clean
+        env:
+          GOVERSION: ${{ env.GOVERSION }}
+
       - name: Run GoReleaser
+        if: github.event_name == 'push'
         uses: goreleaser/goreleaser-action@v4
         with:
           version: latest
