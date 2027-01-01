@@ -29,11 +29,11 @@ import (
 )
 
 const (
-	cliName = `Copyright © 2021-2026 Daniele Rondina <geaaru@macaronios.org>
+	cliName = `Copyright © 2021-2027 Daniele Rondina <geaaru@macaronios.org>
 
 Tar-formers - A golang tool to control tar flows/streams
 `
-	TARFORMERS_VERSION = `0.13.1`
+	TARFORMERS_VERSION = `0.14.0`
 )
 
 var (
