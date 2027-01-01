@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	specs "github.com/geaaru/tar-formers/pkg/specs"
 	"github.com/geaaru/tar-formers/pkg/tools"
@@ -56,13 +57,29 @@ func (t *TarFormers) CreateFile(dir, name string, mode os.FileMode, reader io.Re
 
 	err = t.semaphore.Acquire(*t.Ctx, 1)
 	if err != nil {
-		return nil, errors.New("Error on acquire sem on processing file " + file)
+		return nil, fmt.Errorf("Error on acquire sem on processing file %s: %w", file, err)
 	}
 
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
+		t.semaphore.Release(1)
 		return nil, errors.New(
 			fmt.Sprintf("Error on open file %s: %s", file, err.Error()))
+	}
+
+	return t.writeFile(f, file, reader, header, nil)
+}
+
+// writeFile writes the content of the entry and closes the file. The caller
+// must own a slot of the semaphore, released here. The function finish (if
+// defined) is called on the file completed, before the close.
+func (t *TarFormers) writeFile(f *os.File, file string, reader io.Reader,
+	header *tar.Header, finish func(*os.File) error) (*specs.FileChecksum, error) {
+
+	fail := func(err error) (*specs.FileChecksum, error) {
+		f.Close()
+		t.semaphore.Release(1)
+		return nil, err
 	}
 
 	// Copy file content
@@ -77,17 +94,20 @@ func (t *TarFormers) CreateFile(dir, name string, mode os.FileMode, reader io.Re
 		)
 	}
 
-	nb, err := io.CopyBuffer(writer, reader, copyBuffer)
+	nb, err := io.CopyBuffer(writer, t.ctxReader(reader), copyBuffer)
 	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("Error on write file %s: %s",
-			file, err.Error())
+		return fail(fmt.Errorf("Error on write file %s: %w",
+			file, err))
 	}
 	if nb != header.Size {
-		f.Close()
-		return nil, fmt.Errorf(
+		return fail(fmt.Errorf(
 			"For file %s written file are different %d - %d",
-			file, nb, header.Size)
+			file, nb, header.Size))
+	}
+	if finish != nil {
+		if err := finish(f); err != nil {
+			return fail(err)
+		}
 	}
 
 	if t.Config.GetLogging().Level == "debug" {
@@ -160,7 +180,7 @@ func (t *TarFormers) ExistFile(path string) (bool, error) {
 func (t *TarFormers) SetFileProps(path string, meta *specs.FileMeta, link bool) error {
 	if t.Task.SameOwner {
 		if link {
-			if err := os.Lchown(path, meta.Uid, meta.Gid); err != nil {
+			if err := chownLink(path, meta.Uid, meta.Gid); err != nil {
 				return errors.New(
 					fmt.Sprintf("For path %s error on chown: %s",
 						path, err.Error()))
@@ -184,7 +204,12 @@ func (t *TarFormers) SetFileProps(path string, meta *specs.FileMeta, link bool) 
 
 	// maintaining access and modification time in best effort fashion
 	if t.Task.SameChtimes {
-		err := os.Chtimes(path, meta.AccessTime, meta.ModTime)
+		var err error
+		if link {
+			err = lchtimes(path, meta.AccessTime, meta.ModTime)
+		} else {
+			err = os.Chtimes(path, meta.AccessTime, meta.ModTime)
+		}
 		if err != nil {
 			t.Logger.Warning(
 				fmt.Sprintf("[%s] Error on chtimes: %s", path, err.Error()))
@@ -202,6 +227,50 @@ func (t *TarFormers) SetFileProps(path string, meta *specs.FileMeta, link bool) 
 	}
 
 	return nil
+}
+
+// chownLink changes the owner of a symlink or of a hardlink. The inode of a
+// hardlink is that of its file, already completed: the kernel removes the setuid
+// and setgid bits and the capabilities on every chown, also without changes.
+func chownLink(path string, uid, gid int) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() {
+		return os.Lchown(path, uid, gid)
+	}
+	if (uid == -1 || int(st.Uid) == uid) && (gid == -1 || int(st.Gid) == gid) {
+		return nil
+	}
+	if err := os.Lchown(path, uid, gid); err != nil {
+		return err
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return os.Chmod(path, info.Mode())
+	}
+	return nil
+}
+
+// timespec converts a time. A zero value leaves the time of the file as is,
+// like os.Chtimes.
+func timespec(v time.Time) unix.Timespec {
+	if v.IsZero() {
+		return unix.Timespec{Nsec: unix.UTIME_OMIT}
+	}
+	ts, err := unix.TimeToTimespec(v)
+	if err != nil {
+		return unix.Timespec{Nsec: unix.UTIME_OMIT}
+	}
+	return ts
+}
+
+// lchtimes is os.Chtimes on the link and not on its target, that could be
+// also outside of the extraction directory.
+func lchtimes(path string, atime, mtime time.Time) error {
+	ts := []unix.Timespec{timespec(atime), timespec(mtime)}
+	return unix.UtimesNanoAt(unix.AT_FDCWD, path, ts, unix.AT_SYMLINK_NOFOLLOW)
 }
 
 func (t *TarFormers) GetXattr(path string) (map[string]string, error) {
@@ -273,6 +342,20 @@ func (t *TarFormers) CreateBlockCharFifo(file string, mode os.FileMode, header *
 		modeDev |= unix.S_IFCHR
 	case tar.TypeFifo:
 		modeDev |= unix.S_IFIFO
+		// mknod fails if the path already exists. An existing FIFO is kept,
+		// because it could be in use by a running process: its owner and
+		// permissions are updated by the caller. The other files are
+		// replaced like for the regular files.
+		info, err := os.Lstat(file)
+		if err == nil {
+			if info.Mode()&os.ModeNamedPipe != 0 {
+				return nil
+			}
+			err = os.Remove(file)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 
 	dev := int(uint32(unix.Mkdev(uint32(header.Devmajor), uint32(header.Devminor))))

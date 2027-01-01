@@ -64,6 +64,7 @@ func newPortalCommand(config *specs.Config) *cobra.Command {
 			file, _ := cmd.Flags().GetString("file")
 			compression, _ := cmd.Flags().GetString("compression")
 			summary, _ := cmd.Flags().GetBool("summary")
+			secure, _ := cmd.Flags().GetBool("secure")
 
 			// Check instance
 			tarformers := executor.NewTarFormers(config)
@@ -83,6 +84,13 @@ func newPortalCommand(config *specs.Config) *cobra.Command {
 
 			if summary {
 				s.Summary = summary
+			}
+
+			if secure {
+				if s.Security == nil {
+					s.Security = &specs.SecurityRules{}
+				}
+				s.Security.Enabled = true
 			}
 
 			opts := tools.NewTarReaderCompressionOpts(compression == "")
@@ -129,6 +137,8 @@ func newPortalCommand(config *specs.Config) *cobra.Command {
 	flags.String("compression", "",
 		"Specify tarball compression and ignoring extension of the file."+
 			" Possible values: gz|gzip|zstd|xz|bz2|bzip2|none.")
+	flags.Bool("secure", false,
+		"Validate the entries of an archive not trusted. See the section security of the specs file.")
 	flags.Bool("summary", false, "Generate summary of the elaboration to stdout.")
 
 	return cmd

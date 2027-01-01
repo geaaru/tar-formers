@@ -39,6 +39,10 @@ func (t *TarFormers) InjectFile2Writer(tw *tar.Writer,
 	file, fnewname string, stat *fs.FileInfo,
 	iMap *map[inodeResource]string) error {
 
+	if err := t.ctxErr(); err != nil {
+		return err
+	}
+
 	s := *stat
 	imap := *iMap
 
@@ -144,6 +148,9 @@ func (t *TarFormers) InjectFile2Writer(tw *tar.Writer,
 
 	header.Uid = int(stat_t.Uid)
 	header.Gid = int(stat_t.Gid)
+	if err := t.owners.archive(file, header); err != nil {
+		return err
+	}
 
 	t.Logger.Debug(fmt.Sprintf("Processing file %s -> %s of type %d",
 		file, header.Name, header.Typeflag))
@@ -202,10 +209,10 @@ func (t *TarFormers) InjectFile2Writer(tw *tar.Writer,
 		)
 	}
 
-	_, err = io.Copy(writer, f)
+	_, err = io.Copy(writer, t.ctxReader(f))
 	if err != nil {
-		return fmt.Errorf("Error on copy data for file %s: %s",
-			file, err.Error())
+		return fmt.Errorf("Error on copy data for file %s: %w",
+			file, err)
 	}
 
 	if t.TaskWriter.Summary {

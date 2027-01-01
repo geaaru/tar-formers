@@ -44,6 +44,9 @@ func (t *TarFormers) RunTaskBridgeMulti(inputs []BridgeInput,
 	if err := out.Prepare(); err != nil {
 		return err
 	}
+	if err := checkBridge(out); err != nil {
+		return err
+	}
 	t.TaskWriter = out
 	t.summary = nil
 	tarWriter := tar.NewWriter(t.writer)
@@ -52,6 +55,9 @@ func (t *TarFormers) RunTaskBridgeMulti(inputs []BridgeInput,
 	for i, input := range inputs {
 		if input.Spec == nil || input.Open == nil {
 			return fmt.Errorf("invalid bridge input %d", i+1)
+		}
+		if err := checkBridge(input.Spec); err != nil {
+			return fmt.Errorf("invalid bridge input %d: %w", i+1, err)
 		}
 		t.Task = input.Spec
 		if err := t.Task.Prepare(); err != nil {

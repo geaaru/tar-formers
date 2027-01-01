@@ -44,6 +44,7 @@ type SpecFile struct {
 	Rename     []RenameRule `yaml:"rename,omitempty" json:"rename,omitempty"`
 	RenamePath []RenameRule `yaml:"rename_paths,omitempty" json:"rename_paths,omitempty"`
 
+	// Exact remap of the ids, and of the names to an id or to another name.
 	RemapUids   map[string]string `yaml:"remap_uids,omitempty" json:"remap_uids,omitempty"`
 	RemapGids   map[string]string `yaml:"remap_gids,omitempty" json:"remap_gids,omitempty"`
 	RemapUsers  map[string]string `yaml:"remap_users,omitempty" json:"remap_users,omitempty"`
@@ -55,6 +56,13 @@ type SpecFile struct {
 	BrokenLinksFatal bool `yaml:"broken_links_fatal,omitempty" json:"broken_links_fatal,omitempty"`
 	EnableMutex      bool `yaml:"enable_mutex,omitempty" json:"enable_mutex,omitempty"`
 	OverwritePerms   bool `yaml:"overwrite_perms,omitempty" json:"overwrite_perms,omitempty"`
+
+	// Ranges of ids between the archive and the filesystem.
+	IdMaps *IdMaps `yaml:"id_maps,omitempty" json:"id_maps,omitempty"`
+	// Source of the names used by map_entities, remap_users and remap_groups.
+	Entities *EntitiesRules `yaml:"entities,omitempty" json:"entities,omitempty"`
+	// Rules for the extraction of archives not trusted.
+	Security *SecurityRules `yaml:"security,omitempty" json:"security,omitempty"`
 
 	mapModifier   map[string]bool  `yaml:"-" json:"-"`
 	ignoreRegexes []*regexp.Regexp `yaml:"-" json:"-"`

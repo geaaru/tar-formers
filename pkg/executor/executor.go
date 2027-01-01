@@ -77,6 +77,10 @@ type TarFormers struct {
 	Ctx       *context.Context
 	semaphore *semaphore.Weighted
 
+	// Source of the names of the users and of the groups.
+	entities EntityResolver
+	owners   *ownerMapper
+
 	flushMutex sync.Mutex
 	FlushErrs  []error
 
@@ -153,6 +157,15 @@ func (t *TarFormers) SetFileWriterHandler(f TarFileWriterHandlerFunc) {
 }
 
 func (t *TarFormers) RunTaskWriter(task *specs.SpecFile) error {
+	return t.RunTaskWriterWithContext(context.Background(), task)
+}
+
+// RunTaskWriterWithContext is RunTaskWriter with a context. The cancellation
+// is checked for every entry and during the copy of the files: the archive
+// written until then is incomplete. A Write blocked on the output is not
+// interrupted: the caller must close the writer.
+func (t *TarFormers) RunTaskWriterWithContext(ctx context.Context,
+	task *specs.SpecFile) error {
 	if task == nil || task.Writer == nil {
 		return errors.New("Invalid task")
 	}
@@ -162,6 +175,7 @@ func (t *TarFormers) RunTaskWriter(task *specs.SpecFile) error {
 		return errors.New("No archive dirs or files defined on task")
 	}
 
+	t.Ctx = &ctx
 	t.TaskWriter = task
 	t.TaskWriter.Prepare()
 
@@ -169,10 +183,16 @@ func (t *TarFormers) RunTaskWriter(task *specs.SpecFile) error {
 		t.summary = specs.NewTaskSummary()
 	}
 
+	owners, err := t.newOwnerMapper(task, "/")
+	if err != nil {
+		return err
+	}
+	t.owners = owners
+
 	tarWriter := tar.NewWriter(t.writer)
 	defer tarWriter.Close()
 
-	err := t.HandleTarFlowWriter(tarWriter)
+	err = t.HandleTarFlowWriter(tarWriter)
 	if err != nil {
 		return err
 	}
@@ -187,6 +207,10 @@ func (t *TarFormers) RunTaskBridge(in, out *specs.SpecFile) error {
 
 	if out == nil || out.Writer == nil {
 		return errors.New("Invalid out task")
+	}
+
+	if err := checkBridge(in, out); err != nil {
+		return err
 	}
 
 	t.TaskWriter = out
@@ -419,8 +443,7 @@ func (t *TarFormers) HandleTarFlowWriter(tarWriter *tar.Writer) error {
 			err := t.InjectDir2Writer(tarWriter, d, &imap)
 			if err != nil {
 				return fmt.Errorf(
-					"Error on inject directory %s: %s", d,
-					err.Error())
+					"Error on inject directory %s: %w", d, err)
 			}
 		}
 
@@ -438,7 +461,7 @@ func (t *TarFormers) HandleTarFlowWriter(tarWriter *tar.Writer) error {
 				f, t.TaskWriter.GetRename(f), &info, &imap)
 			if err != nil {
 				return fmt.Errorf(
-					"Error on inject file %s: %s", f, err.Error())
+					"Error on inject file %s: %w", f, err)
 			}
 		}
 	}
@@ -447,6 +470,15 @@ func (t *TarFormers) HandleTarFlowWriter(tarWriter *tar.Writer) error {
 }
 
 func (t *TarFormers) RunTask(task *specs.SpecFile, dir string) error {
+	return t.RunTaskWithContext(context.Background(), task, dir)
+}
+
+// RunTaskWithContext is RunTask with a context. The cancellation is checked
+// for every entry and during the copy of the files: the entries extracted
+// until then are left on the target directory. A Read blocked on the input
+// is not interrupted: the caller must close the reader.
+func (t *TarFormers) RunTaskWithContext(ctx context.Context,
+	task *specs.SpecFile, dir string) error {
 	if task == nil {
 		return errors.New("Invalid task")
 	}
@@ -467,8 +499,7 @@ func (t *TarFormers) RunTask(task *specs.SpecFile, dir string) error {
 	}
 
 	// Setup parallel context and semaphore
-	context := context.TODO()
-	t.Ctx = &context
+	t.Ctx = &ctx
 	if task.MaxOpenFiles <= 0 {
 		task.MaxOpenFiles = 10
 	}
@@ -500,6 +531,7 @@ func (t *TarFormers) RunTask(task *specs.SpecFile, dir string) error {
 func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 	var ans error = nil
 	links := []specs.Link{}
+	secureLinks := []*secureLink{}
 
 	if !strings.HasSuffix(dir, "/") {
 		dir = dir + "/"
@@ -507,7 +539,27 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 
 	t.Task.Prepare()
 
+	secure, err := t.newSecureTarget(dir)
+	if err != nil {
+		return err
+	}
+	if secure != nil {
+		defer secure.Close()
+	}
+	var owners *ownerMapper
+	if t.Task.SameOwner {
+		if owners, err = t.newOwnerMapper(t.Task, dir); err != nil {
+			return err
+		}
+	} else if t.Task.IdMaps != nil {
+		return errors.New("id_maps requires same_owner")
+	}
+
 	for {
+		if err := t.ctxErr(); err != nil {
+			return err
+		}
+
 		header, err := tarReader.Next()
 		newDir := false
 
@@ -519,6 +571,16 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 		if err != nil {
 			ans = err
 			break
+		}
+
+		if secure != nil {
+			if err := secure.check(header); err != nil {
+				return err
+			}
+			if secure.skip(header) {
+				t.Logger.Debug(fmt.Sprintf("File %s skipped.", header.Name))
+				continue
+			}
 		}
 
 		absPath := "/" + header.Name
@@ -605,6 +667,23 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 		fIdentity := specs.NewFileIdentity(header.Typeflag, name)
 		fIdentity.Size = header.Size
 
+		if secure != nil {
+			switch header.Typeflag {
+			case tar.TypeLink:
+				secureLinks = append(secureLinks, &secureLink{name: name, target: linkName, header: header})
+			case tar.TypeSymlink:
+				secureLinks = append(secureLinks, &secureLink{name: name, target: header.Linkname, header: header})
+			default:
+				if fIdentity.Checksum, err = secure.extract(name, header, tarReader, owners); err != nil {
+					return err
+				}
+			}
+			if t.Task.Summary && fIdentity.Name != "" {
+				t.summary.AddFile(fIdentity)
+			}
+			continue
+		}
+
 		switch header.Typeflag {
 		case tar.TypeDir:
 			newDir, err = t.CreateDir(targetPath, info.Mode())
@@ -642,7 +721,7 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 					TypeFlag: header.Typeflag,
 					Meta:     specs.NewFileMeta(header),
 				})
-		case tar.TypeChar, tar.TypeBlock:
+		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			err := t.CreateBlockCharFifo(targetPath, info.Mode(), header)
 			if err != nil {
 				return err
@@ -652,9 +731,12 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 
 		// Set this an option
 		switch header.Typeflag {
-		case tar.TypeDir, tar.TypeReg, tar.TypeRegA, tar.TypeBlock, tar.TypeFifo:
+		case tar.TypeDir, tar.TypeReg, tar.TypeRegA, tar.TypeBlock, tar.TypeChar, tar.TypeFifo:
 			meta := specs.NewFileMeta(header)
 			if header.Typeflag != tar.TypeDir || newDir || (!newDir && t.Task.OverwritePerms2Dir()) {
+				if err := owners.extract(name, &meta); err != nil {
+					return err
+				}
 				err := t.SetFileProps(targetPath, &meta, false)
 				if err != nil {
 					return err
@@ -668,10 +750,25 @@ func (t *TarFormers) HandleTarFlow(tarReader *tar.Reader, dir string) error {
 
 	}
 
+	for _, l := range secureLinks {
+		if err := t.ctxErr(); err != nil {
+			return err
+		}
+		if err := secure.link(l, owners); err != nil {
+			return err
+		}
+	}
+
 	// Create all links
 	if len(links) > 0 {
 		//links = t.GetOrderedLinks(links)
 		for i := range links {
+			if err := t.ctxErr(); err != nil {
+				return err
+			}
+			if err := owners.extract(links[i].Name, &links[i].Meta); err != nil {
+				return err
+			}
 			err := t.CreateLink(links[i])
 			if err != nil {
 				return err
