@@ -29,24 +29,26 @@ rename:
     dest: "/etc/resolv.conf.example"
 
 # Define a list of uids to remap. The uid is a uint32 number.
-# Not yet implemented.
 #remap_uids:
 #  100: 101
 
 # Define a list of gids to remap. The uid is a uint32 number.
-# Not yet implemented.
 #remap_gids:
 #  1000: 1001
 
-# Set the same owner present on tarfile. Default true.
-same_onwer: false
+# Set the same owner present on tarfile. Required by the remap of the owners.
+same_owner: false
 
 # Set the access and modification time present on tar header. Default false.
 same_chtimes: true
 
 # Using the user/group names present on tar header and resolve it.
-# Not yet implemented.
 # map_entities: false
 
 # Warning on create hardlink and sym
 broken_links_fatal: false
+
+# See the README for the ranges of ids (id_maps), the source of the names
+# (entities) and the extraction of archives not trusted (security).
+#security:
+#  enabled: true
